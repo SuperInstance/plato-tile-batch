@@ -1,7 +1,8 @@
 [package]
 name = "plato-tile-batch"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
+exclude = ["AGENT.md", "CLAUDE.md", "memory/", "target/"]
 description = "Bulk tile processing — validate, filter, dedup, and partition in batch operations"
 license = "MIT"
 repository = "https://github.com/SuperInstance/plato-tile-batch"

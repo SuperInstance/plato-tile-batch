@@ -1,7 +1,7 @@
 //! plato-tile-batch — Batch Tile Processing
 //!
-//! Import, export, transform, and validate tiles in bulk.
-//! Designed for Oracle1's 2,000+ tile exports and JC1's living knowledge dumps.
+//! Validate, filter, dedup and partition tiles held in memory.
+//! It does not read, write or transform them.
 //!
 //! ## Why
 //! Single-tile operations are for interactive use. The fleet needs to process
@@ -54,7 +54,8 @@ impl BatchSummary {
         if self.total == 0 {
             return 0.0;
         }
-        (self.accepted + self.accepted_with_warnings()) as f64 / self.total as f64
+        // `accepted` already includes the tiles with warnings.
+        self.accepted as f64 / self.total as f64
     }
     pub fn accepted_with_warnings(&self) -> usize {
         self.warnings
@@ -86,39 +87,42 @@ impl BatchValidator {
     pub fn validate(&self, tile: &Tile) -> BatchResult {
         let mut errors = Vec::new();
         let mut warnings = Vec::new();
+        let question_chars = tile.question.chars().count();
+        let answer_chars = tile.answer.chars().count();
 
-        if tile.confidence < self.min_confidence {
+        if !(0.0..=1.0).contains(&tile.confidence) {
+            errors.push(format!(
+                "confidence {} is not between 0 and 1",
+                tile.confidence
+            ));
+        } else if tile.confidence < self.min_confidence {
             errors.push(format!(
                 "confidence {:.2} < {:.2}",
                 tile.confidence, self.min_confidence
             ));
         }
-        if tile.question.len() < self.min_question_len {
+        if question_chars < self.min_question_len {
             errors.push(format!(
                 "question {} chars < {} min",
-                tile.question.len(),
-                self.min_question_len
+                question_chars, self.min_question_len
             ));
         }
-        if tile.answer.len() < self.min_answer_len {
+        if answer_chars < self.min_answer_len {
             errors.push(format!(
                 "answer {} chars < {} min",
-                tile.answer.len(),
-                self.min_answer_len
+                answer_chars, self.min_answer_len
             ));
         }
-        if tile.question.len() > self.max_question_len {
+        if question_chars > self.max_question_len {
             warnings.push(format!(
                 "question {} chars > {} max (truncatable)",
-                tile.question.len(),
-                self.max_question_len
+                question_chars, self.max_question_len
             ));
         }
-        if tile.answer.len() > self.max_answer_len {
+        if answer_chars > self.max_answer_len {
             warnings.push(format!(
                 "answer {} chars > {} max (truncatable)",
-                tile.answer.len(),
-                self.max_answer_len
+                answer_chars, self.max_answer_len
             ));
         }
         if tile.domain.is_empty() {
@@ -205,8 +209,13 @@ impl TileBatch {
     ) -> (Vec<&'a Tile>, Vec<&'a Tile>) {
         let mut accepted = Vec::new();
         let mut rejected = Vec::new();
-        for (r, t) in results.iter().zip(tiles.iter()) {
-            match r.status {
+        // A tile with no result has not passed.
+        let statuses = results
+            .iter()
+            .map(|r| &r.status)
+            .chain(std::iter::repeat(&TileStatus::Skipped));
+        for (status, t) in statuses.zip(tiles.iter()) {
+            match status {
                 TileStatus::Accepted | TileStatus::AcceptedWithWarnings => accepted.push(t),
                 TileStatus::Rejected | TileStatus::Skipped => rejected.push(t),
             }
@@ -229,9 +238,16 @@ impl TileBatch {
 
     /// Assign sequential IDs to tiles that have empty IDs.
     pub fn assign_ids(tiles: &mut [Tile], prefix: &str) {
+        let mut used: std::collections::HashSet<String> =
+            tiles.iter().map(|t| t.id.clone()).collect();
         for (i, tile) in tiles.iter_mut().enumerate() {
             if tile.id.is_empty() {
-                tile.id = format!("{}-{}", prefix, i + 1);
+                let mut n = i + 1;
+                while used.contains(&format!("{prefix}-{n}")) {
+                    n += 1;
+                }
+                tile.id = format!("{prefix}-{n}");
+                used.insert(tile.id.clone());
             }
         }
     }
@@ -243,12 +259,22 @@ impl TileBatch {
         }
         let total = tiles.len();
         let avg_confidence: f64 = tiles.iter().map(|t| t.confidence).sum::<f64>() / total as f64;
+        // `f64::min` would skip a NaN; report it instead.
+        let unknown = tiles.iter().any(|t| t.confidence.is_nan());
         let min_conf = tiles.iter().map(|t| t.confidence).fold(f64::MAX, f64::min);
+        let min_conf = if unknown { f64::NAN } else { min_conf };
         let max_conf = tiles.iter().map(|t| t.confidence).fold(f64::MIN, f64::max);
-        let avg_q_len: f64 =
-            tiles.iter().map(|t| t.question.len() as f64).sum::<f64>() / total as f64;
-        let avg_a_len: f64 =
-            tiles.iter().map(|t| t.answer.len() as f64).sum::<f64>() / total as f64;
+        let max_conf = if unknown { f64::NAN } else { max_conf };
+        let avg_q_len: f64 = tiles
+            .iter()
+            .map(|t| t.question.chars().count() as f64)
+            .sum::<f64>()
+            / total as f64;
+        let avg_a_len: f64 = tiles
+            .iter()
+            .map(|t| t.answer.chars().count() as f64)
+            .sum::<f64>()
+            / total as f64;
         let mut domains: HashMap<String, usize> = HashMap::new();
         for t in tiles {
             *domains.entry(t.domain.clone()).or_insert(0) += 1;
