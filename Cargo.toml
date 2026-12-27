@@ -1,8 +1,13 @@
 [package]
 name = "plato-tile-batch"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
-description = "Bulk tile processing — validate, filter, dedup, and partition in batch operations"
+rust-version = "1.56"
+description = "Bulk Q/A tile operations: threshold validation with per-tile verdicts and a batch summary, domain filter, accept/reject partition, exact dedup, ID assignment, stats"
 license = "MIT"
 repository = "https://github.com/SuperInstance/plato-tile-batch"
+homepage = "https://github.com/SuperInstance/plato-tile-batch"
+documentation = "https://docs.rs/plato-tile-batch"
 readme = "README.md"
+keywords = ["plato", "tiles", "batch", "validation", "dedup"]
+categories = ["data-structures", "text-processing"]
