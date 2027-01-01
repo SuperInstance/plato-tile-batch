@@ -1,68 +1,109 @@
-//! plato-tile-batch — Batch Tile Processing
+//! Bulk operations on question/answer tiles: threshold validation with a
+//! per-batch summary, domain filtering, accept/reject partitioning, exact
+//! duplicate removal, ID assignment, and summary statistics.
 //!
-//! Validate, filter, dedup and partition tiles held in memory.
-//! It does not read, write or transform them.
-//!
-//! ## Why
-//! Single-tile operations are for interactive use. The fleet needs to process
-//! thousands of tiles at once — from exports, from training runs, from audits.
+//! The README follows as the crate documentation; its examples are doctests.
+#![warn(missing_docs)]
+#![doc = include_str!("../README.md")]
 
 use std::collections::HashMap;
 
-/// A minimal tile for batch processing.
+/// A minimal question/answer tile. All fields are public and unvalidated;
+/// [`BatchValidator::validate`] is the only check.
 #[derive(Debug, Clone)]
 pub struct Tile {
+    /// Identifier; may be empty (see [`TileBatch::assign_ids`]).
     pub id: String,
+    /// The question text.
     pub question: String,
+    /// The answer text.
     pub answer: String,
+    /// Domain label; an empty domain is a validation error.
     pub domain: String,
+    /// Confidence score. Must lie in `[0, 1]`; a NaN or infinite confidence
+    /// is rejected by [`BatchValidator::validate`].
     pub confidence: f64,
+    /// Free-form tags; none is a validation warning.
     pub tags: Vec<String>,
 }
 
 /// Result of processing a single tile in a batch.
 #[derive(Debug, Clone)]
 pub struct BatchResult {
+    /// The tile's `id` at validation time.
     pub tile_id: String,
+    /// The verdict.
     pub status: TileStatus,
+    /// One message per failed rule; non-empty iff `status == Rejected`.
     pub errors: Vec<String>,
+    /// One message per warning rule that fired.
     pub warnings: Vec<String>,
 }
 
+/// Verdict for one tile.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TileStatus {
+    /// No errors, no warnings.
     Accepted,
+    /// At least one error.
     Rejected,
+    /// No errors, at least one warning.
     AcceptedWithWarnings,
+    /// Never produced by this crate; available to callers that pre-screen
+    /// tiles. Counted in `BatchSummary::skipped`, and treated as rejected by
+    /// [`TileBatch::partition`].
     Skipped,
 }
 
 /// Result of an entire batch operation.
+///
+/// Invariant: `accepted + rejected + skipped == total`, and
+/// `warnings <= accepted`.
 #[derive(Debug, Clone)]
 pub struct BatchSummary {
+    /// Number of tiles in the batch.
     pub total: usize,
+    /// Tiles with status `Accepted` **or** `AcceptedWithWarnings`.
     pub accepted: usize,
+    /// Tiles with status `Rejected`.
     pub rejected: usize,
+    /// Tiles with status `Skipped` (always 0 from [`TileBatch::validate_batch`]).
     pub skipped: usize,
+    /// Tiles with status `AcceptedWithWarnings` (a subset of `accepted`); a
+    /// count of tiles, not of warning messages.
     pub warnings: usize,
+    /// Tile count per domain string, over all tiles (rejected included).
     pub domains: HashMap<String, usize>,
+    /// One line per rejected tile: `"<id>: <error>; <error>..."`.
     pub errors: Vec<String>,
 }
 
 impl BatchSummary {
+    /// `accepted / total` (accepted includes accepted-with-warnings), in
+    /// `[0, 1]`; 0.0 for an empty batch.
+    ///
+    /// Before 0.1.1 this added the warned tiles a second time and could exceed
+    /// 1 (one warned tile gave 2.0).
     pub fn pass_rate(&self) -> f64 {
         if self.total == 0 {
             return 0.0;
         }
-        // `accepted` already includes the tiles with warnings.
         self.accepted as f64 / self.total as f64
     }
+    /// Number of tiles accepted with warnings (same as `warnings`).
     pub fn accepted_with_warnings(&self) -> usize {
         self.warnings
     }
 }
 
-/// Validation rules for batch processing.
+/// Validation thresholds. Lengths are measured in **characters** (Unicode
+/// scalar values), not bytes.
+///
+/// Errors (reject): `confidence` outside `[0, 1]` (NaN and the infinities
+/// included) or below `min_confidence`; question or answer shorter than its
+/// minimum; empty `domain`. Warnings (accept with warnings): question or
+/// answer longer than its maximum (nothing is truncated); no tags.
+#[derive(Debug, Clone)]
 pub struct BatchValidator {
     min_confidence: f64,
     min_question_len: usize,
@@ -84,12 +125,35 @@ impl Default for BatchValidator {
 }
 
 impl BatchValidator {
+    /// A validator with explicit thresholds. The default is
+    /// `new(0.3, 10, 10, 50_000, 100_000)`.
+    pub fn new(
+        min_confidence: f64,
+        min_question_len: usize,
+        min_answer_len: usize,
+        max_question_len: usize,
+        max_answer_len: usize,
+    ) -> Self {
+        BatchValidator {
+            min_confidence,
+            min_question_len,
+            min_answer_len,
+            max_question_len,
+            max_answer_len,
+        }
+    }
+
+    /// Check one tile against every rule and collect all messages. Never
+    /// panics. Rule order in `errors`: confidence, question length, answer
+    /// length, domain; in `warnings`: question length, answer length, tags.
     pub fn validate(&self, tile: &Tile) -> BatchResult {
         let mut errors = Vec::new();
         let mut warnings = Vec::new();
         let question_chars = tile.question.chars().count();
         let answer_chars = tile.answer.chars().count();
 
+        // A confidence outside [0, 1] is impossible; a NaN fails every
+        // comparison, so reject it explicitly as well.
         if !(0.0..=1.0).contains(&tile.confidence) {
             errors.push(format!(
                 "confidence {} is not between 0 and 1",
@@ -115,13 +179,13 @@ impl BatchValidator {
         }
         if question_chars > self.max_question_len {
             warnings.push(format!(
-                "question {} chars > {} max (truncatable)",
+                "question {} chars > {} max",
                 question_chars, self.max_question_len
             ));
         }
         if answer_chars > self.max_answer_len {
             warnings.push(format!(
-                "answer {} chars > {} max (truncatable)",
+                "answer {} chars > {} max",
                 answer_chars, self.max_answer_len
             ));
         }
@@ -149,11 +213,12 @@ impl BatchValidator {
     }
 }
 
-/// Batch processor.
+/// Namespace for batch operations (all associated functions; no state).
 pub struct TileBatch;
 
 impl TileBatch {
-    /// Process a batch of tiles through validation.
+    /// Validate every tile; return one result per tile, in input order, and a
+    /// summary. O(n) plus the validator's cost per tile.
     pub fn validate_batch(
         tiles: &[Tile],
         validator: &BatchValidator,
@@ -197,12 +262,14 @@ impl TileBatch {
         (results, summary)
     }
 
-    /// Filter tiles by domain.
+    /// Tiles whose `domain` equals `domain` exactly (case-sensitive), in order.
     pub fn filter_by_domain<'a>(tiles: &'a [Tile], domain: &str) -> Vec<&'a Tile> {
         tiles.iter().filter(|t| t.domain == domain).collect()
     }
 
-    /// Partition tiles into accepted and rejected.
+    /// Split tiles into (accepted or accepted-with-warnings, rejected or
+    /// skipped), pairing `results[i]` with `tiles[i]`. A tile with no
+    /// matching result has not passed: it is returned on the rejected side.
     pub fn partition<'a>(
         results: &[BatchResult],
         tiles: &'a [Tile],
@@ -223,7 +290,8 @@ impl TileBatch {
         (accepted, rejected)
     }
 
-    /// Deduplicate tiles by question+answer exact match.
+    /// Keep the first tile of each exact (byte-equal) `(question, answer)`
+    /// pair, in input order. IDs, domains and confidence are not compared.
     pub fn dedup(tiles: &[Tile]) -> Vec<&Tile> {
         let mut seen: std::collections::HashSet<(String, String)> =
             std::collections::HashSet::new();
@@ -236,23 +304,29 @@ impl TileBatch {
             .collect()
     }
 
-    /// Assign sequential IDs to tiles that have empty IDs.
+    /// Give every tile with an empty `id` the id `"{prefix}-{position}"`, where
+    /// `position` is its 1-based position in the slice (not a count of empty
+    /// ids). An id already in use is skipped, so the assigned ids never
+    /// collide with an existing one.
     pub fn assign_ids(tiles: &mut [Tile], prefix: &str) {
         let mut used: std::collections::HashSet<String> =
             tiles.iter().map(|t| t.id.clone()).collect();
         for (i, tile) in tiles.iter_mut().enumerate() {
             if tile.id.is_empty() {
                 let mut n = i + 1;
-                while used.contains(&format!("{prefix}-{n}")) {
+                while used.contains(&format!("{}-{}", prefix, n)) {
                     n += 1;
                 }
-                tile.id = format!("{prefix}-{n}");
+                tile.id = format!("{}-{}", prefix, n);
                 used.insert(tile.id.clone());
             }
         }
     }
 
-    /// Compute batch statistics without full validation.
+    /// Means, min/max confidence, mean question/answer character lengths and
+    /// the domain histogram, without validating. All zeros for an empty
+    /// slice. A NaN confidence makes the mean NaN, and min/max report NaN
+    /// as well rather than skipping the unknown value.
     pub fn quick_stats(tiles: &[Tile]) -> BatchStats {
         if tiles.is_empty() {
             return BatchStats::default();
@@ -292,15 +366,24 @@ impl TileBatch {
     }
 }
 
+/// Output of [`TileBatch::quick_stats`].
 #[derive(Debug, Clone, Default)]
 pub struct BatchStats {
+    /// Number of tiles.
     pub total: usize,
+    /// Arithmetic mean of `confidence`.
     pub avg_confidence: f64,
+    /// Smallest `confidence`.
     pub min_confidence: f64,
+    /// Largest `confidence`.
     pub max_confidence: f64,
+    /// Mean question length in characters.
     pub avg_question_len: f64,
+    /// Mean answer length in characters.
     pub avg_answer_len: f64,
+    /// Number of distinct domain strings.
     pub domain_count: usize,
+    /// Tile count per domain.
     pub domains: HashMap<String, usize>,
 }
 
