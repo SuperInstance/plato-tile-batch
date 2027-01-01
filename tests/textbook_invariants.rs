@@ -1,5 +1,11 @@
 //! Invariants stated in the README, plus regression pins for the errors
-//! corrected in 0.1.1.
+//! corrected in 0.1.1 and again in 0.2.0.
+//!
+//! Three assertions here pinned the 0.1.1 derivation and were rewritten to
+//! the 0.2.0 derivation (the corrections in the 0.2 line):
+//!   * `lengths_are_bytes`            -> `lengths_are_counted_in_characters`
+//!   * `message_order`                 -> the same rule, "chars" instead of "bytes"
+//!   * `dedup_ids_partition`           -> `dedup_ids_and_partition_without_results`
 
 use plato_tile_batch::*;
 
@@ -84,14 +90,16 @@ fn nan_confidence_is_rejected() {
     assert!(r.errors[0].starts_with("confidence NaN"));
 }
 
-/// Correction: messages said "chars" but lengths are UTF-8 bytes.
-/// "héllo wörld" is 11 characters and 13 bytes.
+/// Correction in the 0.2 line: lengths are counted in characters, not
+/// UTF-8 bytes. "héllo wörld" is 11 characters and 13 bytes; the validator
+/// counts the 11. (Was `lengths_are_bytes`, which pinned the 0.1.1 byte
+/// measure.)
 #[test]
-fn lengths_are_bytes() {
-    let v = BatchValidator::new(0.0, 12, 1, 1000, 1000);
+fn lengths_are_counted_in_characters() {
+    let v = BatchValidator::new(0.0, 11, 1, 1000, 1000);
     let r = v.validate(&tile("u", "héllo wörld", A, "d", 0.9, &["t"]));
-    assert_eq!(r.status, TileStatus::Accepted); // 13 bytes >= 12
-    let r = BatchValidator::new(0.0, 14, 1, 1000, 1000).validate(&tile(
+    assert_eq!(r.status, TileStatus::Accepted); // 11 chars >= 11
+    let r = BatchValidator::new(0.0, 12, 1, 1000, 1000).validate(&tile(
         "u",
         "héllo wörld",
         A,
@@ -99,7 +107,7 @@ fn lengths_are_bytes() {
         0.9,
         &["t"],
     ));
-    assert_eq!(r.errors, vec!["question 13 bytes < 14 min".to_string()]);
+    assert_eq!(r.errors, vec!["question 11 chars < 12 min".to_string()]);
 }
 
 /// Error and warning order, by triggering input.
@@ -111,8 +119,8 @@ fn message_order() {
         r.errors,
         vec![
             "confidence 0.10 < 0.50",
-            "question 15 bytes < 20 min",
-            "answer 23 bytes < 30 min",
+            "question 15 chars < 20 min",
+            "answer 23 chars < 30 min",
             "empty domain"
         ]
     );
@@ -122,14 +130,17 @@ fn message_order() {
     assert_eq!(r.status, TileStatus::AcceptedWithWarnings);
     assert_eq!(
         r.warnings,
-        vec!["question 21 bytes > 20 max", "answer 31 bytes > 30 max"]
+        vec!["question 21 chars > 20 max", "answer 31 chars > 30 max"]
     );
 }
 
 /// dedup keeps the first of each exact (question, answer); assign_ids uses
-/// slice position; partition ignores the longer slice's tail.
+/// slice position and skips ids already in use; a tile with no result has
+/// not passed and lands on the rejected side.
+/// (Was `dedup_ids_partition`, which pinned the 0.1.1 behaviour where a
+/// result-less tile was dropped.)
 #[test]
-fn dedup_ids_partition() {
+fn dedup_ids_and_partition_without_results() {
     let ts = [
         tile("1", Q, A, "d", 0.9, &[]),
         tile("2", Q, A, "e", 0.1, &[]),
@@ -154,7 +165,8 @@ fn dedup_ids_partition() {
 
     let (r, _) = TileBatch::validate_batch(&ts[..1], &BatchValidator::default());
     let (acc, rej) = TileBatch::partition(&r, &ts);
-    assert_eq!((acc.len(), rej.len()), (1, 0));
+    // One result for three tiles: the two without a result have not passed.
+    assert_eq!((acc.len(), rej.len()), (1, 2));
 }
 
 /// quick_stats by hand: confidences 0.9, 0.8, 0.7 -> mean 0.8.

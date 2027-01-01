@@ -20,8 +20,8 @@ pub struct Tile {
     pub answer: String,
     /// Domain label; an empty domain is a validation error.
     pub domain: String,
-    /// Confidence score. No range is enforced beyond the validator's minimum;
-    /// NaN is rejected.
+    /// Confidence score. Must lie in `[0, 1]`; a NaN or infinite confidence
+    /// is rejected by [`BatchValidator::validate`].
     pub confidence: f64,
     /// Free-form tags; none is a validation warning.
     pub tags: Vec<String>,
@@ -96,13 +96,13 @@ impl BatchSummary {
     }
 }
 
-/// Validation thresholds. Lengths are measured in **bytes** of UTF-8
-/// (`str::len`), not characters.
+/// Validation thresholds. Lengths are measured in **characters** (Unicode
+/// scalar values), not bytes.
 ///
-/// Errors (reject): `confidence` NaN or below `min_confidence`; question or
-/// answer shorter than its minimum; empty `domain`. Warnings (accept with
-/// warnings): question or answer longer than its maximum (nothing is
-/// truncated); no tags.
+/// Errors (reject): `confidence` outside `[0, 1]` (NaN and the infinities
+/// included) or below `min_confidence`; question or answer shorter than its
+/// minimum; empty `domain`. Warnings (accept with warnings): question or
+/// answer longer than its maximum (nothing is truncated); no tags.
 #[derive(Debug, Clone)]
 pub struct BatchValidator {
     min_confidence: f64,
@@ -149,40 +149,44 @@ impl BatchValidator {
     pub fn validate(&self, tile: &Tile) -> BatchResult {
         let mut errors = Vec::new();
         let mut warnings = Vec::new();
+        let question_chars = tile.question.chars().count();
+        let answer_chars = tile.answer.chars().count();
 
-        // A NaN confidence fails every comparison, so reject it explicitly.
-        if tile.confidence.is_nan() || tile.confidence < self.min_confidence {
+        // A confidence outside [0, 1] is impossible; a NaN fails every
+        // comparison, so reject it explicitly as well.
+        if !(0.0..=1.0).contains(&tile.confidence) {
+            errors.push(format!(
+                "confidence {} is not between 0 and 1",
+                tile.confidence
+            ));
+        } else if tile.confidence < self.min_confidence {
             errors.push(format!(
                 "confidence {:.2} < {:.2}",
                 tile.confidence, self.min_confidence
             ));
         }
-        if tile.question.len() < self.min_question_len {
+        if question_chars < self.min_question_len {
             errors.push(format!(
-                "question {} bytes < {} min",
-                tile.question.len(),
-                self.min_question_len
+                "question {} chars < {} min",
+                question_chars, self.min_question_len
             ));
         }
-        if tile.answer.len() < self.min_answer_len {
+        if answer_chars < self.min_answer_len {
             errors.push(format!(
-                "answer {} bytes < {} min",
-                tile.answer.len(),
-                self.min_answer_len
+                "answer {} chars < {} min",
+                answer_chars, self.min_answer_len
             ));
         }
-        if tile.question.len() > self.max_question_len {
+        if question_chars > self.max_question_len {
             warnings.push(format!(
-                "question {} bytes > {} max",
-                tile.question.len(),
-                self.max_question_len
+                "question {} chars > {} max",
+                question_chars, self.max_question_len
             ));
         }
-        if tile.answer.len() > self.max_answer_len {
+        if answer_chars > self.max_answer_len {
             warnings.push(format!(
-                "answer {} bytes > {} max",
-                tile.answer.len(),
-                self.max_answer_len
+                "answer {} chars > {} max",
+                answer_chars, self.max_answer_len
             ));
         }
         if tile.domain.is_empty() {
@@ -264,16 +268,21 @@ impl TileBatch {
     }
 
     /// Split tiles into (accepted or accepted-with-warnings, rejected or
-    /// skipped), pairing `results[i]` with `tiles[i]`. If the slices differ in
-    /// length the extra elements of the longer one are ignored.
+    /// skipped), pairing `results[i]` with `tiles[i]`. A tile with no
+    /// matching result has not passed: it is returned on the rejected side.
     pub fn partition<'a>(
         results: &[BatchResult],
         tiles: &'a [Tile],
     ) -> (Vec<&'a Tile>, Vec<&'a Tile>) {
         let mut accepted = Vec::new();
         let mut rejected = Vec::new();
-        for (r, t) in results.iter().zip(tiles.iter()) {
-            match r.status {
+        // A tile with no result has not passed.
+        let statuses = results
+            .iter()
+            .map(|r| &r.status)
+            .chain(std::iter::repeat(&TileStatus::Skipped));
+        for (status, t) in statuses.zip(tiles.iter()) {
+            match status {
                 TileStatus::Accepted | TileStatus::AcceptedWithWarnings => accepted.push(t),
                 TileStatus::Rejected | TileStatus::Skipped => rejected.push(t),
             }
@@ -297,30 +306,49 @@ impl TileBatch {
 
     /// Give every tile with an empty `id` the id `"{prefix}-{position}"`, where
     /// `position` is its 1-based position in the slice (not a count of empty
-    /// ids). Existing ids are not checked, so a collision is possible.
+    /// ids). An id already in use is skipped, so the assigned ids never
+    /// collide with an existing one.
     pub fn assign_ids(tiles: &mut [Tile], prefix: &str) {
+        let mut used: std::collections::HashSet<String> =
+            tiles.iter().map(|t| t.id.clone()).collect();
         for (i, tile) in tiles.iter_mut().enumerate() {
             if tile.id.is_empty() {
-                tile.id = format!("{}-{}", prefix, i + 1);
+                let mut n = i + 1;
+                while used.contains(&format!("{}-{}", prefix, n)) {
+                    n += 1;
+                }
+                tile.id = format!("{}-{}", prefix, n);
+                used.insert(tile.id.clone());
             }
         }
     }
 
-    /// Means, min/max confidence, mean question/answer byte lengths and the
-    /// domain histogram, without validating. All zeros for an empty slice.
-    /// NaN confidences make the mean NaN but are skipped by min/max.
+    /// Means, min/max confidence, mean question/answer character lengths and
+    /// the domain histogram, without validating. All zeros for an empty
+    /// slice. A NaN confidence makes the mean NaN, and min/max report NaN
+    /// as well rather than skipping the unknown value.
     pub fn quick_stats(tiles: &[Tile]) -> BatchStats {
         if tiles.is_empty() {
             return BatchStats::default();
         }
         let total = tiles.len();
         let avg_confidence: f64 = tiles.iter().map(|t| t.confidence).sum::<f64>() / total as f64;
+        // `f64::min` would skip a NaN; report it instead.
+        let unknown = tiles.iter().any(|t| t.confidence.is_nan());
         let min_conf = tiles.iter().map(|t| t.confidence).fold(f64::MAX, f64::min);
+        let min_conf = if unknown { f64::NAN } else { min_conf };
         let max_conf = tiles.iter().map(|t| t.confidence).fold(f64::MIN, f64::max);
-        let avg_q_len: f64 =
-            tiles.iter().map(|t| t.question.len() as f64).sum::<f64>() / total as f64;
-        let avg_a_len: f64 =
-            tiles.iter().map(|t| t.answer.len() as f64).sum::<f64>() / total as f64;
+        let max_conf = if unknown { f64::NAN } else { max_conf };
+        let avg_q_len: f64 = tiles
+            .iter()
+            .map(|t| t.question.chars().count() as f64)
+            .sum::<f64>()
+            / total as f64;
+        let avg_a_len: f64 = tiles
+            .iter()
+            .map(|t| t.answer.chars().count() as f64)
+            .sum::<f64>()
+            / total as f64;
         let mut domains: HashMap<String, usize> = HashMap::new();
         for t in tiles {
             *domains.entry(t.domain.clone()).or_insert(0) += 1;
@@ -349,9 +377,9 @@ pub struct BatchStats {
     pub min_confidence: f64,
     /// Largest `confidence`.
     pub max_confidence: f64,
-    /// Mean question length in bytes.
+    /// Mean question length in characters.
     pub avg_question_len: f64,
-    /// Mean answer length in bytes.
+    /// Mean answer length in characters.
     pub avg_answer_len: f64,
     /// Number of distinct domain strings.
     pub domain_count: usize,

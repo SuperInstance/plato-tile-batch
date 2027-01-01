@@ -1,8 +1,9 @@
 [package]
 name = "plato-tile-batch"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.56"
+exclude = ["AGENT.md", "CLAUDE.md", "memory/", "target/"]
 description = "Bulk Q/A tile operations: threshold validation with per-tile verdicts and a batch summary, domain filter, accept/reject partition, exact dedup, ID assignment, stats"
 license = "MIT"
 repository = "https://github.com/SuperInstance/plato-tile-batch"
