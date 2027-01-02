@@ -11,6 +11,38 @@ statistics. Plain `std`, no dependencies.
 plato-tile-batch = "0.2.0"
 ```
 
+## Quick start
+
+```rust
+use plato_tile_batch::{BatchValidator, Tile, TileBatch};
+
+let tile = |id: &str, answer: &str, confidence: f64| Tile {
+    id: id.into(),
+    question: "How deep is the channel?".into(),
+    answer: answer.into(),
+    domain: "nav".into(),
+    confidence, // 0.0 to 1.0
+    tags: vec!["boat".into()],
+};
+let tiles = [
+    tile("a", "About four metres.", 0.9),
+    tile("b", "About four metres.", 0.1), // below the minimum of 0.3
+    tile("c", "4 m", 0.9),                 // shorter than 10 characters
+];
+
+let (results, summary) = TileBatch::validate_batch(&tiles, &BatchValidator::default());
+assert_eq!((summary.accepted, summary.rejected), (1, 2));
+for error in &results[2].errors {
+    println!("c: {error}"); // why it was rejected
+}
+
+let (good, bad) = TileBatch::partition(&results, &tiles);
+assert_eq!(good[0].id, "a");
+assert_eq!(bad.len(), 2);
+```
+
+`cargo run --example clean_a_batch` goes on to fill in missing ids and drop duplicates.
+
 ## Why it exists
 
 You have hundreds or thousands of Q/A tiles (from an export, a training
@@ -127,7 +159,7 @@ Four tiles — two clean, one without tags (warning), one with an empty
 domain (error) — give `accepted = 3`, `warnings = 1`, `rejected = 1`,
 pass rate `3/4 = 0.75`.
 
-```text
+```rust
 use plato_tile_batch::*;
 
 fn tile(id: &str, domain: &str, conf: f64, tags: &[&str]) -> Tile {
@@ -164,7 +196,7 @@ assert_eq!(TileBatch::dedup(&tiles).len(), 1); // all four share question and an
 **Custom thresholds, characters not bytes.** `"héllo wörld"` is 11
 characters (13 bytes); the validator counts the 11.
 
-```text
+```rust
 use plato_tile_batch::*;
 
 let t = Tile {
